@@ -62,7 +62,6 @@
 
     const tableBody = document.querySelector(".schedule-table tbody");
     const status = document.getElementById("schedule-status");
-    const chinaTimeDisplay = document.getElementById("china-time");
     const weekNumberInput = document.getElementById("week-number-editor");
     const isAdmin = document.body.dataset.admin === "true";
     const isSuperAdmin = document.body.dataset.adminRole === "super";
@@ -93,7 +92,6 @@
     const isValidWeekNumber = (value) =>
         Number.isInteger(value) && value >= 1 && value <= 53;
     let networkChinaTime = null;
-    let chinaTimeSyncFailed = false;
     const getMinutes = (timeText) => {
         const match = timeText.match(/(\d{1,2}):(\d{2})\s*(AM|PM)/i);
         if (!match) {
@@ -105,27 +103,14 @@
         }
         return hour * 60 + Number(match[2]);
     };
-    const updateChinaClockAndHighlight = () => {
-        if (!chinaTimeDisplay || !networkChinaTime) {
+    const updateCurrentLectureHighlight = () => {
+        if (!networkChinaTime) {
             return;
         }
         const currentTime = new Date(
             networkChinaTime.wallClockEpoch + performance.now() - networkChinaTime.syncedAt
         );
         const dayIndex = (currentTime.getUTCDay() + 6) % 7;
-        const formatter = new Intl.DateTimeFormat(undefined, {
-            timeZone: "UTC",
-            weekday: "short",
-            month: "short",
-            day: "numeric",
-            hour: "numeric",
-            minute: "2-digit",
-            second: "2-digit"
-        });
-        chinaTimeDisplay.textContent =
-            `China Standard Time (UTC+8): ${formatter.format(currentTime)}` +
-            (chinaTimeSyncFailed ? " (last network sync; refresh failed)" : "");
-
         const currentMinutes = currentTime.getUTCHours() * 60 + currentTime.getUTCMinutes();
         tableBody.querySelectorAll("td[data-row][data-day]").forEach((cell) => {
             const rowIndex = Number(cell.dataset.row);
@@ -184,16 +169,9 @@
                 ),
                 syncedAt: performance.now()
             };
-            chinaTimeSyncFailed = false;
-            updateChinaClockAndHighlight();
+            updateCurrentLectureHighlight();
         } catch (error) {
-            chinaTimeSyncFailed = true;
-            if (networkChinaTime) {
-                updateChinaClockAndHighlight();
-            } else if (chinaTimeDisplay) {
-                chinaTimeDisplay.textContent =
-                    `China time is unavailable; ongoing lectures cannot be determined. ${error.message}`;
-            }
+            console.warn("Could not sync time for the current-lecture highlight:", error);
         } finally {
             window.clearTimeout(timeout);
         }
@@ -303,14 +281,26 @@
     updateWeekNumberDisplay();
     render();
     renderAnnouncement(announcement);
-    updateChinaClockAndHighlight();
+    updateCurrentLectureHighlight();
     void syncChinaTime();
-    window.setInterval(updateChinaClockAndHighlight, 1000);
+    window.setInterval(updateCurrentLectureHighlight, 1000);
     window.setInterval(syncChinaTime, 5 * 60 * 1000);
     window.addEventListener("resize", () => renderAnnouncement(announcement));
     setStatus("Loading shared schedule from Supabase...");
+    const notificationToggle = document.getElementById("notification-toggle");
+    if (notificationToggle) {
+        import("./push-notifications.js").then(({ setupPushNotifications }) => {
+            setupPushNotifications(notificationToggle, document.getElementById("notification-status"));
+        }).catch((error) => {
+            const notificationStatus = document.getElementById("notification-status");
+            if (notificationStatus) {
+                notificationStatus.textContent = `Could not load notifications: ${error.message}`;
+            }
+        });
+    }
     let selectedSource = null;
     let saveTimer;
+    let pendingSaveResolve = null;
     let scheduleSaveInFlight = false;
 
     const cacheCurrentState = () => {
@@ -354,7 +344,7 @@
             if (hasVisibleChanges || !wasEditorReady) {
                 render();
                 renderAnnouncement(announcement);
-                updateChinaClockAndHighlight();
+                updateCurrentLectureHighlight();
                 setStatus(message);
             }
         } catch (error) {
@@ -396,10 +386,31 @@
             return;
         }
         try {
-            const savedState = await scheduleSync.publishAnnouncement(message);
-            setStatus("Announcement synced to Supabase.");
+            await scheduleSync.publishAnnouncement(message);
         } catch (error) {
             setStatus(`Announcement is shown locally but could not sync: ${error.message}`);
+            return;
+        }
+        try {
+            const result = await scheduleSync.sendPushNotification(message);
+            const attempted = Number(result?.attempted);
+            const delivered = Number(result?.delivered);
+            const failed = Number(result?.failed ?? attempted - delivered);
+            if (!Number.isInteger(attempted) || !Number.isInteger(delivered) ||
+                !Number.isInteger(failed) || attempted < 0 || delivered < 0 || failed < 0) {
+                throw new Error("The push service returned an invalid delivery summary.");
+            }
+            if (attempted === 0) {
+                setStatus("Announcement synced; no devices have notifications enabled.");
+            } else if (delivered === attempted) {
+                setStatus(`Announcement synced; notifications sent to ${delivered} device(s).`);
+            } else if (delivered > 0) {
+                setStatus(`Announcement synced; notifications sent to ${delivered} of ${attempted} device(s), ${failed} could not be reached.`);
+            } else {
+                setStatus(`Announcement synced, but none of ${attempted} device(s) could be reached.`);
+            }
+        } catch (error) {
+            setStatus(`Announcement synced to Supabase; mobile push is not available yet: ${error.message}`);
         }
     };
 
@@ -588,7 +599,7 @@
             });
             tableBody.append(tableRow);
         });
-        updateChinaClockAndHighlight();
+        updateCurrentLectureHighlight();
     }
 
     const save = (debounce = false) => {
@@ -597,64 +608,88 @@
             : "Saving changes in this browser...");
         hasPendingScheduleChanges = true;
         window.clearTimeout(saveTimer);
-        const persist = async () => {
-            saveTimer = undefined;
-            if (!scheduleSync || !syncReady) {
-                try {
-                    localStorage.setItem(scheduleStorageKey, JSON.stringify(schedule));
-                    localStorage.setItem(weekNumberStorageKey, String(weekNumber));
-                } catch (error) {
-                    setStatus(`Could not save changes in this browser: ${error.message}`);
-                    hasPendingScheduleChanges = false;
-                    return;
-                }
-                hasPendingScheduleChanges = false;
-                setStatus("Changes saved in this browser only. Supabase is unavailable.");
-                return;
-            }
-            const savedSchedule = JSON.stringify(schedule);
-            const savedWeekNumber = weekNumber;
-            scheduleSaveInFlight = true;
-            try {
-                const savedState = await scheduleSync.saveSchedule(schedule, weekNumber);
-                const isCurrentSave = JSON.stringify(schedule) === savedSchedule &&
-                    weekNumber === savedWeekNumber;
-                if (isCurrentSave) {
-                    hasPendingScheduleChanges = false;
-                }
-                try {
-                    localStorage.setItem(scheduleStorageKey, JSON.stringify(schedule));
-                    localStorage.setItem(weekNumberStorageKey, String(weekNumber));
-                } catch (error) {
-                    setStatus(`Schedule synced, but could not be cached in this browser: ${error.message}`);
-                    return;
-                }
-                setStatus("Changes saved to Supabase and synced to other devices.");
-            } catch (error) {
-                hasPendingScheduleChanges = false;
-                if (pendingRemoteState) {
-                    applySharedState(pendingRemoteState, "The shared schedule changed; your save was rejected.");
-                    pendingRemoteState = null;
-                }
-                setStatus(`Could not save to Supabase: ${error.message}`);
-            } finally {
-                scheduleSaveInFlight = false;
-                if (pendingRemoteState) {
-                    const remoteState = pendingRemoteState;
-                    pendingRemoteState = null;
-                    applySharedState(remoteState);
-                }
-            }
-        };
-        if (debounce) {
-            saveTimer = window.setTimeout(persist, 350);
-        } else {
-            persist();
+        if (pendingSaveResolve) {
+            pendingSaveResolve(false);
+            pendingSaveResolve = null;
         }
-        return true;
+
+        return new Promise((resolve) => {
+            const persist = async () => {
+                saveTimer = undefined;
+                pendingSaveResolve = null;
+                let succeeded = false;
+                let completionMessage = "";
+
+                if (!scheduleSync || !syncReady) {
+                    try {
+                        localStorage.setItem(scheduleStorageKey, JSON.stringify(schedule));
+                        localStorage.setItem(weekNumberStorageKey, String(weekNumber));
+                        succeeded = true;
+                        hasPendingScheduleChanges = false;
+                        completionMessage = "Changes saved in this browser only. Supabase is unavailable.";
+                    } catch (error) {
+                        hasPendingScheduleChanges = false;
+                        completionMessage = `Could not save changes in this browser: ${error.message}`;
+                    }
+                    setStatus(completionMessage);
+                    resolve(succeeded);
+                    return;
+                }
+
+                const savedSchedule = JSON.stringify(schedule);
+                const savedWeekNumber = weekNumber;
+                scheduleSaveInFlight = true;
+                try {
+                    await scheduleSync.saveSchedule(schedule, weekNumber);
+                    succeeded = true;
+                    if (JSON.stringify(schedule) === savedSchedule && weekNumber === savedWeekNumber) {
+                        hasPendingScheduleChanges = false;
+                    }
+                    try {
+                        localStorage.setItem(scheduleStorageKey, JSON.stringify(schedule));
+                        localStorage.setItem(weekNumberStorageKey, String(weekNumber));
+                        completionMessage = "Changes saved to Supabase and synced to other devices.";
+                    } catch (error) {
+                        completionMessage = `Schedule synced, but could not be cached in this browser: ${error.message}`;
+                    }
+                } catch (error) {
+                    hasPendingScheduleChanges = false;
+                    completionMessage = `Could not save to Supabase: ${error.message}`;
+                    let currentState = pendingRemoteState;
+                    pendingRemoteState = null;
+                    if (!currentState) {
+                        try {
+                            currentState = await scheduleSync.getCurrentState();
+                        } catch (readError) {
+                            completionMessage += ` Could not refresh the shared schedule: ${readError.message}`;
+                        }
+                    }
+                    if (currentState) {
+                        applySharedState(currentState, "Save rejected; showing the latest shared schedule.");
+                    }
+                } finally {
+                    scheduleSaveInFlight = false;
+                    if (pendingRemoteState && !hasPendingScheduleChanges && !saveTimer) {
+                        const remoteState = pendingRemoteState;
+                        pendingRemoteState = null;
+                        applySharedState(remoteState);
+                    }
+                }
+
+                setStatus(completionMessage);
+                resolve(succeeded);
+            };
+
+            if (debounce) {
+                pendingSaveResolve = resolve;
+                saveTimer = window.setTimeout(() => void persist(), 350);
+            } else {
+                void persist();
+            }
+        });
     };
 
-    const moveEvent = (source, target) => {
+    const moveEvent = async (source, target) => {
         if (
             !Number.isInteger(source?.row) ||
             !Number.isInteger(source?.day) ||
@@ -697,8 +732,8 @@
         targetSlot.push(movedEvent);
         selectedSource = null;
         render();
-        if (save()) {
-            publishAnnouncement(
+        if (await save()) {
+            await publishAnnouncement(
                 `${movedEvent.teacher || "A teacher"}: ${movedEvent.course || "A lecture"} moved from ${days[source.day]} at ${times[source.row]} to ${days[target.day]} at ${times[target.row]}.`
             );
         }
@@ -715,6 +750,10 @@
         let touchDrag = null;
         let suppressClick = false;
 
+        weekNumberInput?.addEventListener("focus", () => {
+            weekNumberInput.dataset.originalValue = String(weekNumber);
+        });
+
         weekNumberInput?.addEventListener("input", () => {
             const nextWeekNumber = Number(weekNumberInput.value);
             if (!isValidWeekNumber(nextWeekNumber)) {
@@ -730,17 +769,23 @@
             save(true);
         });
 
-        weekNumberInput?.addEventListener("change", () => {
+        weekNumberInput?.addEventListener("change", async () => {
             const nextWeekNumber = Number(weekNumberInput.value);
             if (!isValidWeekNumber(nextWeekNumber)) {
                 weekNumberInput.value = String(weekNumber);
                 setStatus("Week number must be between 1 and 53.");
             } else {
-                save();
+                const previousWeekNumber = Number(
+                    weekNumberInput.dataset.originalValue ?? weekNumber
+                );
+                delete weekNumberInput.dataset.originalValue;
+                if (await save() && previousWeekNumber !== nextWeekNumber) {
+                    await publishAnnouncement(`The class schedule is now on Week ${nextWeekNumber}.`);
+                }
             }
         });
 
-        tableBody.addEventListener("submit", (submitEvent) => {
+        tableBody.addEventListener("submit", async (submitEvent) => {
             const form = submitEvent.target.closest(".add-lecture-form");
             if (!form) {
                 return;
@@ -783,8 +828,8 @@
             slot.push(lecture);
             addingSlot = null;
             render();
-            if (save()) {
-                publishAnnouncement(
+            if (await save()) {
+                await publishAnnouncement(
                     `${lecture.teacher}: ${lecture.course} was added for ${days[day]} at ${times[row]}.`
                 );
             }
@@ -827,7 +872,7 @@
             save(true);
         });
 
-        tableBody.addEventListener("focusout", (focusEvent) => {
+        tableBody.addEventListener("focusout", async (focusEvent) => {
             const field = focusEvent.target.closest("[data-field]");
             const card = field?.closest(".schedule-event");
             const cell = card?.closest("td[data-row][data-day]");
@@ -850,14 +895,14 @@
                 weeks: "weeks",
                 location: "room or location"
             };
-            if (save()) {
-                publishAnnouncement(
+            if (await save()) {
+                await publishAnnouncement(
                     `${item.teacher || "A teacher"}: ${item.course || "A lecture"} updated (${fieldLabels[field.dataset.field] || "class details"}) for ${days[Number(cell.dataset.day)]} at ${times[Number(cell.dataset.row)]}.`
                 );
             }
         });
 
-        tableBody.addEventListener("click", (clickEvent) => {
+        tableBody.addEventListener("click", async (clickEvent) => {
             if (suppressClick) {
                 suppressClick = false;
                 clickEvent.preventDefault();
@@ -905,8 +950,8 @@
                 const [deletedEvent] = schedule[row][day].splice(eventIndex, 1);
                 selectedSource = null;
                 render();
-                if (save()) {
-                    publishAnnouncement(
+                if (await save()) {
+                    await publishAnnouncement(
                         `${deletedEvent.teacher || "A teacher"}: ${deletedEvent.course || "A lecture"} was deleted from ${days[day]} at ${times[row]}.`
                     );
                 }
@@ -1129,14 +1174,14 @@
     }
 
     if (isSuperAdmin) {
-        document.getElementById("reset-schedule")?.addEventListener("click", () => {
+        document.getElementById("reset-schedule")?.addEventListener("click", async () => {
             if (!window.confirm("Restore the original schedule? This will replace your saved changes.")) {
                 return;
             }
             schedule = cloneDefault();
             render();
-            if (save()) {
-                publishAnnouncement("The class schedule was restored to its default timetable.");
+            if (await save()) {
+                await publishAnnouncement("The class schedule was restored to its default timetable.");
             }
         });
     }

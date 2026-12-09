@@ -5,13 +5,16 @@
 }
 
 body {
+    display: flex;
+    min-height: 100vh;
+    flex-direction: column;
     margin: 0;
     background-color: azure;
     font-family: Arial, sans-serif;
 }
 
 .site-footer {
-    margin-top: 2rem;
+    margin-top: auto;
     padding: 1rem clamp(1rem, 3vw, 2rem);
     border-top: 1px solid #d5e4e8;
     background: white;
@@ -24,6 +27,7 @@ body {
     display: flex;
     align-items: center;
     justify-content: space-between;
+    flex-wrap: wrap;
     gap: 1.5rem;
     padding: 0.75rem clamp(1rem, 3vw, 2rem);
     background-color: white;
@@ -115,6 +119,7 @@ body {
 }
 
 .content {
+    flex: 1 0 auto;
     width: 100%;
     max-width: 1600px;
     margin: 1rem auto;
@@ -150,12 +155,6 @@ body {
 
 .schedule-status:empty {
     display: none;
-}
-
-.china-time {
-    margin: -0.3rem 0 0.75rem;
-    color: #385868;
-    font-size: 0.9rem;
 }
 
 .schedule-table td.is-current-lecture {
@@ -585,4 +584,44 @@ thead th:last-child {
     .event-track {
         animation: none;
     }
+}
+
+.header-actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.75rem;
+}
+
+.notification-toggle {
+    padding: 0.4rem 0.65rem;
+    border: 1px solid #78a99a;
+    border-radius: 0.3rem;
+    background: #e6fff2;
+    color: #15583d;
+    font: inherit;
+    font-size: 0.85rem;
+    font-weight: 700;
+    cursor: pointer;
+}
+
+.notification-toggle:hover,
+.notification-toggle:focus-visible {
+    border-color: #16835a;
+    background: #d3ffe8;
+}
+
+.notification-toggle:disabled {
+    cursor: not-allowed;
+    opacity: 0.65;
+}
+
+.notification-status {
+    margin: 0.35rem clamp(1rem, 3vw, 2rem);
+    color: #385868;
+    font-size: 0.8rem;
+}
+
+.notification-status:empty {
+    display: none;
 }
